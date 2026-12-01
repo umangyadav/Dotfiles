@@ -183,15 +183,22 @@ dr() {
     fi
     # Override the image's ENTRYPOINT so the container just idles.
     docker run -d "${opts[@]}" --entrypoint sleep "$@" infinity >/dev/null || return 1
+    echo "Container: $name  (remove with: docker rm -f $name)"
+  fi
 
-    # One-time root setup: user/group entries, sudo, CA trust, and a
-    # user-writable venv at /opt/dev layered over the image's Python packages.
+  # One-time root setup: user/group entries, sudo, CA trust, and a
+  # user-writable venv at /opt/dev layered over the image's Python packages.
+  # Also runs for a reused container whose earlier setup never finished.
+  if ! docker exec "$name" test -f /etc/dr-setup-done; then
     docker exec -i -u root \
       -e uid="$uid" -e gid="$gid" \
       -e gpugids="$(getent group video | cut -d: -f3) $(getent group render | cut -d: -f3)" \
       -e pwent="$(getent passwd "$uid")" -e grent="$(getent group "$gid")" \
       "$name" bash -s <<'EOF'
 set -e
+trap '[ $? -eq 0 ] && touch /etc/dr-setup-done' EXIT
+# On a rerun, /opt/dev may already exist; use the image's own python3.
+PATH=${PATH#/opt/dev/bin:}
 getent passwd "$uid" >/dev/null || echo "$pwent" >> /etc/passwd
 getent group "$gid" >/dev/null || echo "${grent:-hostgroup:x:$gid:}" >> /etc/group
 for g in $gpugids; do
@@ -225,7 +232,6 @@ ln -sf pip /opt/dev/bin/pip3
 chown -R "$uid:$gid" /opt/dev
 EOF
     [[ $? -eq 0 ]] || { echo "dr: setup failed; remove with docker rm -f $name" >&2; return 1; }
-    echo "Container: $name  (remove with: docker rm -f $name)"
   fi
 
   # Open the shell in the current directory when it is mounted in the container.
