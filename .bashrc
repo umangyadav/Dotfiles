@@ -130,15 +130,18 @@ fi
 unset color_prompt force_color_prompt
 alias m="make -j$(nproc)"
 alias python='python3'
-# dr [-n NAME] [docker-run-options...] IMAGE
+# dr [-n|--name NAME] [docker-run-options...] IMAGE
 # Start, or reattach to, a persistent dev container that runs as the host user.
 # The container is named after the image (or NAME), so rerunning dr reuses it.
 # Remove it with: docker rm -f NAME
 dr() {
   local name="" img uid gid wd cert="/usr/local/share/ca-certificates/AMD_CA.crt"
-  if [[ $1 == -n ]]; then name=$2; shift 2; fi
-  if (( $# == 0 )); then
-    echo 'usage: dr [-n NAME] [docker-run-options...] IMAGE' >&2
+  case $1 in
+    -n|--name) name=$2; shift 2 ;;
+    --name=*) name=${1#--name=}; shift ;;
+  esac
+  if (( $# == 0 )) || [[ " $* " == *" --name "* || " $* " == *" --name="* ]]; then
+    echo 'usage: dr [-n|--name NAME] [docker-run-options...] IMAGE' >&2
     return 1
   fi
   img=${!#}
