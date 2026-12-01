@@ -186,17 +186,18 @@ dr() {
     echo "Container: $name  (remove with: docker rm -f $name)"
   fi
 
-  # One-time root setup: user/group entries, sudo, CA trust, and a
-  # user-writable venv at /opt/dev layered over the image's Python packages.
-  # Also runs for a reused container whose earlier setup never finished.
-  if ! docker exec "$name" test -f /etc/dr-setup-done; then
+  # One-time root setup: user/group entries, sudo, CA trust, apt wrappers, and
+  # a user-writable venv at /opt/dev layered over the image's Python packages.
+  # Also runs for a reused container whose setup never finished or is older
+  # (bump the marker version when the setup changes).
+  if ! docker exec "$name" test -f /etc/dr-setup-v2; then
     docker exec -i -u root \
       -e uid="$uid" -e gid="$gid" \
       -e gpugids="$(getent group video | cut -d: -f3) $(getent group render | cut -d: -f3)" \
       -e pwent="$(getent passwd "$uid")" -e grent="$(getent group "$gid")" \
       "$name" bash -s <<'EOF'
 set -e
-trap '[ $? -eq 0 ] && touch /etc/dr-setup-done' EXIT
+trap '[ $? -eq 0 ] && touch /etc/dr-setup-v2' EXIT
 # On a rerun, /opt/dev may already exist; use the image's own python3.
 PATH=${PATH#/opt/dev/bin:}
 getent passwd "$uid" >/dev/null || echo "$pwent" >> /etc/passwd
@@ -204,13 +205,31 @@ getent group "$gid" >/dev/null || echo "${grent:-hostgroup:x:$gid:}" >> /etc/gro
 for g in $gpugids; do
   getent group "$g" >/dev/null || echo "hostgroup$g:x:$g:" >> /etc/group
 done
+command -v update-ca-certificates >/dev/null && update-ca-certificates >/dev/null 2>&1 || true
+if command -v apt-get >/dev/null; then
+  # Images ship with empty package lists; fill them so apt-get install works.
+  apt-get update -qq >/dev/null 2>&1 || echo "dr: apt-get update failed" >&2
+  if ! command -v sudo >/dev/null; then
+    echo "dr: installing sudo" >&2
+    DEBIAN_FRONTEND=noninteractive apt-get install -y -qq sudo >/dev/null 2>&1 \
+      || echo "dr: could not install sudo" >&2
+  fi
+fi
 if [ -d /etc/sudoers.d ]; then
   echo "#$uid ALL=(ALL) NOPASSWD:ALL" > /etc/sudoers.d/hostuser
   chmod 0440 /etc/sudoers.d/hostuser
+  # apt-get/apt wrappers ahead of /usr/bin on PATH, so they work without
+  # typing sudo, from scripts too. sudo's secure_path skips /opt/dev/bin.
+  mkdir -p /opt/dev/bin
+  for cmd in apt-get apt; do
+    [ -x "/usr/bin/$cmd" ] || continue
+    printf '#!/bin/sh\n[ "$(id -u)" = 0 ] && exec /usr/bin/%s "$@"\nexec sudo /usr/bin/%s "$@"\n' \
+      "$cmd" "$cmd" > "/opt/dev/bin/$cmd"
+    chmod 0755 "/opt/dev/bin/$cmd"
+  done
 else
-  echo "dr: sudo is not installed in this image" >&2
+  echo "dr: sudo is not available in this image" >&2
 fi
-command -v update-ca-certificates >/dev/null && update-ca-certificates >/dev/null 2>&1 || true
 if ! command -v python3 >/dev/null; then
   echo "dr: no python3 in this image; skipping the /opt/dev venv" >&2
   exit 0
@@ -222,7 +241,7 @@ python3 -m pip uninstall -y -q triton pytorch-triton-rocm 2>/dev/null || true
 base=$(python3 -c 'import site; print("\n".join(site.getsitepackages()))')
 if ! python3 -m venv --without-pip /opt/dev; then
   echo "dr: python3 -m venv failed; skipping the /opt/dev venv" >&2
-  rm -rf /opt/dev
+  rm -f /opt/dev/bin/python*
   exit 0
 fi
 echo "$base" > "$(/opt/dev/bin/python3 -c 'import sysconfig; print(sysconfig.get_path("purelib"))')/base-image.pth"
