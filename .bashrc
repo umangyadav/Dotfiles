@@ -169,6 +169,9 @@ dr() {
       -e HOME="$HOME"
       # Keep host-only Python packages in ~/.local out of the image's Python.
       -e PYTHONNOUSERSITE=1
+      # Per-container Triton CMake dir, relative to the repo root; the default
+      # one is shared with host builds and caches their compiler choice.
+      -e TRITON_BUILD_DIR="build/$name"
       -e PATH="/opt/dev/bin:${imgpath:-/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin}"
       -w "$HOME/repo"
     )
