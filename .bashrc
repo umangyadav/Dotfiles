@@ -130,53 +130,109 @@ fi
 unset color_prompt force_color_prompt
 alias m="make -j$(nproc)"
 alias python='python3'
+# dr [-n NAME] [docker-run-options...] IMAGE
+# Start, or reattach to, a persistent dev container that runs as the host user.
+# The container is named after the image (or NAME), so rerunning dr reuses it.
+# Remove it with: docker rm -f NAME
 dr() {
-  local uid gid passwd group cert cid
-  uid=$(id -u)
-  gid=$(id -g)
-  passwd="$HOME/.docker-passwd"
-  group="$HOME/.docker-group"
-  cert="/usr/local/share/ca-certificates/AMD_CA.crt"
-
-  if [[ ! -f "$cert" ]]; then
-    printf 'Certificate not found on SSH host: %s\n' "$cert" >&2
+  local name="" img uid gid wd cert="/usr/local/share/ca-certificates/AMD_CA.crt"
+  if [[ $1 == -n ]]; then name=$2; shift 2; fi
+  if (( $# == 0 )); then
+    echo 'usage: dr [-n NAME] [docker-run-options...] IMAGE' >&2
     return 1
   fi
+  img=${!#}
+  uid=$(id -u)
+  gid=$(id -g)
+  [[ -n $name ]] || name="dr-$(printf %s "$img" | tr -c 'A-Za-z0-9_.-' '-')"
 
-  cp /etc/passwd "$passwd"
-  getent passwd "$uid" >> "$passwd"
+  if docker container inspect "$name" &>/dev/null; then
+    (( $# > 1 )) && echo "dr: reusing $name; options ignored (docker rm -f $name to recreate)" >&2
+    docker start "$name" >/dev/null || return 1
+  else
+    local imgpath
+    docker image inspect "$img" &>/dev/null || docker pull "$img" || return 1
+    imgpath=$(docker image inspect -f '{{range .Config.Env}}{{println .}}{{end}}' "$img" | sed -n 's/^PATH=//p')
+    local -a opts=(
+      --name "$name" --hostname "${name:0:63}" --init
+      --user "$uid:$gid"
+      -v "$HOME:$HOME"
+      -v "$HOME/.ssh:$HOME/.ssh:ro"
+      --device=/dev/kfd --device=/dev/dri
+      --group-add "$(getent group video | cut -d: -f3)"
+      --group-add "$(getent group render | cut -d: -f3)"
+      --cap-add=SYS_PTRACE --security-opt seccomp=unconfined
+      --shm-size=16g --ulimit memlock=-1 --ulimit stack=67108864
+      -e HOME="$HOME"
+      # Keep host-only Python packages in ~/.local out of the image's Python.
+      -e PYTHONNOUSERSITE=1
+      -e PATH="/opt/dev/bin:${imgpath:-/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin}"
+      -w "$HOME/repo"
+    )
+    [[ -d /data/umayadav ]] && opts+=(-v /data/umayadav:/data/umayadav)
+    if [[ -f $cert ]]; then
+      opts+=(-v "$cert:$cert:ro" -e NODE_EXTRA_CA_CERTS="$cert")
+      # Debian/Ubuntu CA bundle; pointing these at a missing file would break TLS.
+      if docker run --rm --entrypoint test "$img" -f /etc/ssl/certs/ca-certificates.crt; then
+        opts+=(-e REQUESTS_CA_BUNDLE=/etc/ssl/certs/ca-certificates.crt
+               -e SSL_CERT_FILE=/etc/ssl/certs/ca-certificates.crt)
+      fi
+    fi
+    # Override the image's ENTRYPOINT so the container just idles.
+    docker run -d "${opts[@]}" --entrypoint sleep "$@" infinity >/dev/null || return 1
 
-  cp /etc/group "$group"
-  getent group "$gid" >> "$group" \
-    || printf 'hostgroup:x:%s:\n' "$gid" >> "$group"
+    # One-time root setup: user/group entries, sudo, CA trust, and a
+    # user-writable venv at /opt/dev layered over the image's Python packages.
+    docker exec -i -u root \
+      -e uid="$uid" -e gid="$gid" \
+      -e gpugids="$(getent group video | cut -d: -f3) $(getent group render | cut -d: -f3)" \
+      -e pwent="$(getent passwd "$uid")" -e grent="$(getent group "$gid")" \
+      "$name" bash -s <<'EOF'
+set -e
+getent passwd "$uid" >/dev/null || echo "$pwent" >> /etc/passwd
+getent group "$gid" >/dev/null || echo "${grent:-hostgroup:x:$gid:}" >> /etc/group
+for g in $gpugids; do
+  getent group "$g" >/dev/null || echo "hostgroup$g:x:$g:" >> /etc/group
+done
+if [ -d /etc/sudoers.d ]; then
+  echo "#$uid ALL=(ALL) NOPASSWD:ALL" > /etc/sudoers.d/hostuser
+  chmod 0440 /etc/sudoers.d/hostuser
+else
+  echo "dr: sudo is not installed in this image" >&2
+fi
+command -v update-ca-certificates >/dev/null && update-ca-certificates >/dev/null 2>&1 || true
+if ! command -v python3 >/dev/null; then
+  echo "dr: no python3 in this image; skipping the /opt/dev venv" >&2
+  exit 0
+fi
+# The image's Triton would shadow an editable install of the repo.
+python3 -m pip uninstall -y -q triton pytorch-triton-rocm 2>/dev/null || true
+# All of the image's site dirs (a venv, conda, or Debian's dist-packages).
+# Read them before creating the venv: /opt/dev/bin is first on PATH.
+base=$(python3 -c 'import site; print("\n".join(site.getsitepackages()))')
+if ! python3 -m venv --without-pip /opt/dev; then
+  echo "dr: python3 -m venv failed; skipping the /opt/dev venv" >&2
+  rm -rf /opt/dev
+  exit 0
+fi
+echo "$base" > "$(/opt/dev/bin/python3 -c 'import sysconfig; print(sysconfig.get_path("purelib"))')/base-image.pth"
+printf '#!/bin/sh\nexec /opt/dev/bin/python3 -m pip "$@"\n' > /opt/dev/bin/pip
+chmod +x /opt/dev/bin/pip
+ln -sf pip /opt/dev/bin/pip3
+chown -R "$uid:$gid" /opt/dev
+EOF
+    [[ $? -eq 0 ]] || { echo "dr: setup failed; remove with docker rm -f $name" >&2; return 1; }
+    echo "Container: $name  (remove with: docker rm -f $name)"
+  fi
 
-  # Run as the host user; keep the container alive in the background.
-  cid=$(docker run -d --user "${uid}:${gid}" \
-    -v "$passwd:/etc/passwd:ro" \
-    -v "$group:/etc/group:ro" \
-    -v "$HOME:$HOME" \
-    -v "$HOME/.ssh:$HOME/.ssh:ro" \
-    -v /data/umayadav:/data/umayadav \
-    --mount "type=bind,source=$cert,target=$cert,readonly" \
-    --device=/dev/kfd \
-    --device=/dev/dri \
-    --cap-add=SYS_PTRACE \
-    --group-add="$(getent group video | cut -d: -f3)" \
-    --group-add="$(getent group render | cut -d: -f3)" \
-    --security-opt seccomp=unconfined \
-    -e HOME="$HOME" \
-    -e NODE_EXTRA_CA_CERTS="$cert" \
-    -w "$HOME/repo" \
-    "$@" sleep infinity) || return 1
-
-  # Grant passwordless sudo to the host user inside the container.
-  docker exec -u root "$cid" sh -c \
-    "echo '#${uid} ALL=(ALL) NOPASSWD:ALL' > /etc/sudoers.d/hostuser \
-     && chmod 0440 /etc/sudoers.d/hostuser"
-
-  echo "Container: $cid  (stop with: docker rm -f $cid)"
-  docker exec -it "$cid" bash
+  # Open the shell in the current directory when it is mounted in the container.
+  case $PWD in
+    "$HOME"|"$HOME"/*|/data/umayadav|/data/umayadav/*) wd=$PWD ;;
+    *) wd=$HOME/repo ;;
+  esac
+  docker exec -it -w "$wd" "$name" bash
 }
 
-export PATH="$HOME/.local/bin:$PATH"
+# Host-only tools in ~/.local/bin use the host's Python; keep them out of containers.
+[[ -f /.dockerenv ]] || export PATH="$HOME/.local/bin:$PATH"
 export NODE_EXTRA_CA_CERTS=/usr/local/share/ca-certificates/AMD_CA.crt
